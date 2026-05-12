@@ -1,0 +1,4 @@
+demucs-env/
+separated/
+__pycache__/
+*.pyc
