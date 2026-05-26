@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>gitar-partener</title>
+<script src="https://cdn.jsdelivr.net/npm/@coderline/alphatab@1.4.3/dist/alphaTab.min.js"></script>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; max-width: 1200px; margin: 24px auto; padding: 0 20px; color: #222; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .hint { color: #666; font-size: 13px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  button { font-size: 14px; padding: 6px 12px; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  input[type="range"] { width: 200px; }
+  label.toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+  #status { color: #666; font-size: 13px; }
+  #score-wrap { border: 1px solid #ddd; border-radius: 6px; padding: 12px; min-height: 240px; background: #fff; overflow: auto; max-height: 60vh; }
+  #replay { width: 100%; margin-top: 8px; }
+  #report { margin-top: 16px; }
+  #timeline { width: 100%; height: 28px; border: 1px solid #ddd; border-radius: 4px; background: #fafafa; display: block; }
+  .mistake-list { margin-top: 8px; font-size: 14px; }
+  .mistake-list li { margin: 4px 0; }
+  .mistake-list button { font-size: 12px; padding: 2px 8px; margin-left: 6px; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 12px; background: #eef; font-size: 13px; margin-right: 8px; }
+</style>
+</head>
+<body>
+  <h1>gitar-partener</h1>
+  <p class="hint">练琴闭环:导入 MusicXML 吉他谱 → 按拍子跟弹并录音 → 回放 → 分析失误位置与节奏偏移。本页需经 <code>http://localhost:8124</code> 打开(后端是 <code>server.py</code>)。</p>
+
+  <div class="row">
+    <input id="pick" type="file" accept=".musicxml,.xml" />
+    <span id="status">等待选谱…</span>
+  </div>
+
+  <div class="row" id="transport" hidden>
+    <button id="play">▶ 播放(参考)</button>
+    <button id="pause">⏸ 暂停</button>
+    <button id="stop">⏹ 停止</button>
+    <button id="record">● 录制并跟弹</button>
+    <button id="analyze" disabled>🧠 分析录音</button>
+    <label class="toggle"><input id="metronome" type="checkbox" checked /> 节拍器</label>
+    <label class="toggle"><input id="refsound" type="checkbox" /> 播放参考音(默认关)</label>
+    <label class="toggle">速度 <span id="speed-val">100%</span>
+      <input id="speed" type="range" min="40" max="150" step="5" value="100" />
+    </label>
+  </div>
+
+  <div id="score-wrap"></div>
+
+  <audio id="replay" controls hidden></audio>
+
+  <div id="report" hidden>
+    <div class="row">
+      <span class="pill" id="pill-drift">节奏:—</span>
+      <span class="pill" id="pill-meandist">平均偏差:—</span>
+      <span class="pill" id="pill-nmist">失误段数:—</span>
+    </div>
+    <canvas id="timeline" width="1000" height="28"></canvas>
+    <ol class="mistake-list" id="mistakes"></ol>
+  </div>
+
+  <script>
+    // ---- AlphaTab ------------------------------------------------------------
+    const scoreWrap = document.getElementById("score-wrap");
+    const statusEl = document.getElementById("status");
+    let api = null;
+    let scoreFile = null;       // original File, sent to /analyze
+    let recordedWavBlob = null; // Blob, sent to /analyze and used for replay
+
+    function initApi() {
+      api = new alphaTab.AlphaTabApi(scoreWrap, {
+        core: {
+          fontDirectory: "https://cdn.jsdelivr.net/npm/@coderline/alphatab@1.4.3/dist/font/",
+        },
+        player: {
+          enablePlayer: true,
+          enableCursor: true,
+          enableUserInteraction: true,
+          soundFont: "https://cdn.jsdelivr.net/npm/@coderline/alphatab@1.4.3/dist/soundfont/sonivox.sf2",
+          scrollElement: scoreWrap,
+        },
+        display: { layoutMode: "page", staveProfile: "scoreTab" },
+      });
+      api.scoreLoaded.on(() => {
+        statusEl.textContent = "谱面已加载。";
+        document.getElementById("transport").hidden = false;
+        applyMetronome();
+        applyRefSound();
+        applySpeed();
+      });
+      api.error.on((e) => {
+        console.error("alphatab error", e);
+        statusEl.textContent = "AlphaTab 出错:" + (e && e.message ? e.message : e);
+      });
+    }
+
+    document.getElementById("pick").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      scoreFile = f;
+      statusEl.textContent = "渲染中…";
+      if (!api) initApi();
+      const buf = await f.arrayBuffer();
+      api.load(buf);
+    });
+
+    // ---- Transport ----------------------------------------------------------
+    document.getElementById("play").onclick = () => api && api.play();
+    document.getElementById("pause").onclick = () => api && api.pause();
+    document.getElementById("stop").onclick = () => { stopRecordingIfAny(); api && api.stop(); };
+
+    function applyMetronome() {
+      if (!api) return;
+      api.metronomeVolume = document.getElementById("metronome").checked ? 1.0 : 0.0;
+    }
+    function applyRefSound() {
+      if (!api || !api.score) return;
+      const v = document.getElementById("refsound").checked ? 1.0 : 0.0;
+      api.changeTrackVolume(api.score.tracks, v);
+    }
+    function applySpeed() {
+      if (!api) return;
+      const pct = parseInt(document.getElementById("speed").value, 10);
+      document.getElementById("speed-val").textContent = pct + "%";
+      api.playbackSpeed = pct / 100.0;
+    }
+    document.getElementById("metronome").onchange = applyMetronome;
+    document.getElementById("refsound").onchange = applyRefSound;
+    document.getElementById("speed").oninput = applySpeed;
+
+    // ---- Recording ----------------------------------------------------------
+    let mediaRecorder = null;
+    let micStream = null;
+    let chunks = [];
+
+    document.getElementById("record").onclick = async () => {
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        stopRecordingIfAny();
+        return;
+      }
+      if (!api || !api.score) {
+        statusEl.textContent = "先选谱。";
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        statusEl.textContent = "麦克风授权失败:" + err.message;
+        return;
+      }
+      chunks = [];
+      mediaRecorder = new MediaRecorder(micStream);
+      mediaRecorder.ondataavailable = (e) => e.data && e.data.size && chunks.push(e.data);
+      mediaRecorder.onstop = async () => {
+        const blob = new Blob(chunks, { type: mediaRecorder.mimeType });
+        try {
+          const arr = await blob.arrayBuffer();
+          const ctx = new (window.AudioContext || window.webkitAudioContext)();
+          const decoded = await ctx.decodeAudioData(arr);
+          recordedWavBlob = audioBufferToWavBlob(decoded);
+          const replay = document.getElementById("replay");
+          replay.src = URL.createObjectURL(recordedWavBlob);
+          replay.hidden = false;
+          document.getElementById("analyze").disabled = false;
+          statusEl.textContent = "录音就绪(" + decoded.duration.toFixed(1) + "s),可回放和分析。";
+        } catch (err) {
+          console.error(err);
+          statusEl.textContent = "录音解码失败:" + err.message;
+        }
+        if (micStream) micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      };
+      api.stop();              // start clean from beginning so analysis is aligned
+      mediaRecorder.start();
+      api.play();
+      document.getElementById("record").textContent = "■ 结束录制";
+      statusEl.textContent = "录音中,跟着拍子弹。完成后点结束录制。";
+    };
+
+    function stopRecordingIfAny() {
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+      }
+      document.getElementById("record").textContent = "● 录制并跟弹";
+    }
+
+    // ---- WAV encode (16-bit PCM, mono, AudioBuffer's sampleRate) ------------
+    function audioBufferToWavBlob(buffer) {
+      const numCh = 1;          // mono mix
+      const sr = buffer.sampleRate;
+      const len = buffer.length;
+      // downmix to mono
+      const mono = new Float32Array(len);
+      for (let c = 0; c < buffer.numberOfChannels; c++) {
+        const data = buffer.getChannelData(c);
+        for (let i = 0; i < len; i++) mono[i] += data[i] / buffer.numberOfChannels;
+      }
+      const bytesPerSample = 2;
+      const blockAlign = numCh * bytesPerSample;
+      const byteRate = sr * blockAlign;
+      const dataSize = len * blockAlign;
+      const buf = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buf);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);          // PCM
+      view.setUint16(22, numCh, true);
+      view.setUint32(24, sr, true);
+      view.setUint32(28, byteRate, true);
+      view.setUint16(32, blockAlign, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, dataSize, true);
+      let off = 44;
+      for (let i = 0; i < len; i++) {
+        let s = Math.max(-1, Math.min(1, mono[i]));
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        off += 2;
+      }
+      return new Blob([buf], { type: "audio/wav" });
+    }
+
+    // ---- Analyze ------------------------------------------------------------
+    document.getElementById("analyze").onclick = async () => {
+      if (!recordedWavBlob || !scoreFile) return;
+      statusEl.textContent = "分析中…";
+      const fd = new FormData();
+      fd.append("audio", recordedWavBlob, "rec.wav");
+      fd.append("score", scoreFile, scoreFile.name);
+      let res;
+      try {
+        res = await fetch("/analyze", { method: "POST", body: fd });
+      } catch (err) {
+        statusEl.textContent = "请求失败,确认后端在运行:" + err.message;
+        return;
+      }
+      const result = await res.json();
+      if (result.error) {
+        statusEl.textContent = "后端错误:" + result.error;
+        return;
+      }
+      renderReport(result);
+      statusEl.textContent = "分析完成。";
+    };
+
+    function renderReport(r) {
+      document.getElementById("report").hidden = false;
+
+      const drift = r.tempo_drift_pct;
+      let driftText;
+      if (Math.abs(drift) < 2) driftText = "节奏稳定(±2%)";
+      else if (drift > 0) driftText = `整体拖了 ${drift.toFixed(1)}%`;
+      else driftText = `整体抢了 ${(-drift).toFixed(1)}%`;
+      document.getElementById("pill-drift").textContent = "节奏:" + driftText;
+      document.getElementById("pill-meandist").textContent =
+        "平均偏差:" + (r.mean_distance * 100).toFixed(1) + "%";
+      document.getElementById("pill-nmist").textContent = "失误段数:" + r.mistakes.length;
+
+      // Timeline
+      const canvas = document.getElementById("timeline");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#fafafa"; ctx.fillRect(0, 0, W, H);
+      const dur = Math.max(r.user_duration_s, 0.001);
+      ctx.fillStyle = "#e44";
+      r.mistakes.forEach((m) => {
+        const x0 = (m.start_s / dur) * W;
+        const x1 = (m.end_s / dur) * W;
+        ctx.globalAlpha = 0.3 + 0.7 * Math.min(1, m.severity);
+        ctx.fillRect(x0, 0, Math.max(2, x1 - x0), H);
+      });
+      ctx.globalAlpha = 1;
+
+      // List
+      const ol = document.getElementById("mistakes");
+      ol.innerHTML = "";
+      const replay = document.getElementById("replay");
+      r.mistakes.forEach((m) => {
+        const li = document.createElement("li");
+        li.textContent =
+          fmt(m.start_s) + " – " + fmt(m.end_s) +
+          "  偏差 " + (m.severity * 100).toFixed(0) + "%";
+        const btn = document.createElement("button");
+        btn.textContent = "跳到录音此处";
+        btn.onclick = () => {
+          replay.currentTime = m.start_s;
+          replay.play();
+        };
+        li.appendChild(btn);
+        ol.appendChild(li);
+      });
+    }
+
+    function fmt(s) {
+      const m = Math.floor(s / 60);
+      const r = s - m * 60;
+      return m + ":" + r.toFixed(2).padStart(5, "0");
+    }
+  </script>
+</body>
+</html>

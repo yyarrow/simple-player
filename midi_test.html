@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MIDI Test Player</title>
+<script src="https://cdn.jsdelivr.net/combine/npm/tone@14.7.77,npm/@magenta/music@1.23.1/es6/core.js,npm/focus-visible@5,npm/html-midi-player@1.5.0"></script>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; color: #222; }
+  h1 { font-size: 20px; }
+  #pick { margin: 16px 0 24px; }
+  midi-visualizer {
+    display: block;
+    margin-top: 16px;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    overflow: auto;
+  }
+  midi-visualizer .piano-roll-visualizer {
+    min-height: 360px;
+    background: #fafafa;
+  }
+  midi-visualizer svg rect.note {
+    stroke: #1a1a1a;
+    stroke-width: 0.5px;
+    fill: #2c5fa8;
+  }
+  midi-visualizer svg rect.note.active {
+    fill: #ec4899;
+  }
+  .hint { color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>MIDI Test Player</h1>
+  <p class="hint">Pick a <code>.mid</code> file (e.g. the <code>piano.mid</code> produced by <code>piano_transcribe.py</code>). Plays back with a built-in soundfont and shows a piano-roll.</p>
+
+  <input id="pick" type="file" accept=".mid,.midi,audio/midi" />
+
+  <midi-player id="player" sound-font visualizer="#vis"></midi-player>
+  <midi-visualizer id="vis" type="staff"></midi-visualizer>
+
+  <script>
+    const pick = document.getElementById('pick');
+    const player = document.getElementById('player');
+    let currentUrl = null;
+
+    pick.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (currentUrl) URL.revokeObjectURL(currentUrl);
+      currentUrl = URL.createObjectURL(file);
+      // Only the player gets the src; the bound visualizer (#vis) is
+      // driven by the player, so it renders the same sequence.
+      player.src = currentUrl;
+    });
+
+    player.addEventListener('load', () => console.log('MIDI loaded into player'));
+    document.getElementById('vis').addEventListener('error',
+      (e) => console.error('visualizer error', e));
+  </script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Score Viewer</title>
+<script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.8.7/build/opensheetmusicdisplay.min.js"></script>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; max-width: 1100px; margin: 32px auto; padding: 0 20px; color: #222; }
+  h1 { font-size: 20px; }
+  .hint { color: #666; font-size: 13px; }
+  #pick { margin: 14px 0; }
+  #controls { margin: 8px 0 16px; display: flex; gap: 8px; align-items: center; }
+  #controls button { font-size: 14px; padding: 6px 14px; cursor: pointer; }
+  #status { color: #666; font-size: 13px; margin-left: 8px; }
+  #osmd { border: 1px solid #e2e2e2; border-radius: 6px; padding: 12px; min-height: 200px; background: #fff; }
+</style>
+</head>
+<body>
+  <h1>Score Viewer</h1>
+  <p class="hint">选择 <code>to_score.py</code> 生成的 <code>.musicxml</code>(或 <code>.xml</code>/<code>.mxl</code>)。需经 <code>http://localhost</code> 打开,不能用 file://。</p>
+
+  <input id="pick" type="file" accept=".musicxml,.xml,.mxl" />
+
+  <div id="controls" hidden>
+    <button id="play">▶ 播放</button>
+    <button id="pause">⏸ 暂停</button>
+    <button id="stop">⏹ 停止</button>
+    <span id="status"></span>
+  </div>
+
+  <div id="osmd"></div>
+
+  <!-- Classic script: no top-level module import, so rendering can never be
+       killed by the audio player failing to load. -->
+  <script>
+    const OSMD = window.opensheetmusicdisplay.OpenSheetMusicDisplay;
+    const osmd = new OSMD("osmd", {
+      autoResize: true,
+      drawTitle: true,
+      followCursor: true,
+      backend: "svg",
+    });
+
+    const pick = document.getElementById("pick");
+    const controls = document.getElementById("controls");
+    const statusEl = document.getElementById("status");
+    let audioPlayer = null;
+
+    pick.addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      controls.hidden = true;
+      audioPlayer = null;
+      statusEl.textContent = "渲染中…";
+
+      // 1) Rendering — must always succeed independently.
+      try {
+        const isMxl = file.name.toLowerCase().endsWith(".mxl");
+        const data = isMxl ? await file.arrayBuffer() : await file.text();
+        await osmd.load(data);
+        await osmd.render();
+        osmd.cursor.show();
+        statusEl.textContent = "谱面已渲染。加载播放器…";
+      } catch (err) {
+        console.error("render failed", err);
+        statusEl.textContent = "渲染失败:" + err.message + "(详见控制台)";
+        return;
+      }
+
+      // 2) Playback — best effort, loaded lazily so a failure here cannot
+      //    break the (already rendered) score.
+      try {
+        const mod = await import("https://cdn.jsdelivr.net/npm/osmd-audio-player/+esm");
+        const AudioPlayer = mod.default;
+        audioPlayer = new AudioPlayer();
+        await audioPlayer.loadScore(osmd);
+        controls.hidden = false;
+        statusEl.textContent = "就绪";
+      } catch (err) {
+        console.error("audio init failed", err);
+        controls.hidden = true;
+        statusEl.textContent = "谱面已渲染;播放不可用:" + err.message;
+      }
+    });
+
+    document.getElementById("play").onclick = () => audioPlayer && audioPlayer.play();
+    document.getElementById("pause").onclick = () => audioPlayer && audioPlayer.pause();
+    document.getElementById("stop").onclick = () => audioPlayer && audioPlayer.stop();
+  </script>
+</body>
+</html>
